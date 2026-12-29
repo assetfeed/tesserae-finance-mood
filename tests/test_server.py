@@ -255,12 +255,6 @@ def test_errors_are_cached_for_an_hour(server, monkeypatch, tmp_path):
     assert len(api.requests) == 2
 
 
-def test_a_refused_key_is_not_cached(server, monkeypatch, tmp_path):
-    run(server, monkeypatch, tmp_path, Api(fail=401))
-    (row,) = run(server, monkeypatch, tmp_path, Api())["rows"]
-    assert row["mentions"] == 402
-
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -385,3 +379,70 @@ def test_description_says_what_the_free_plan_covers():
 def test_no_tracking_parameters_in_shipped_files():
     for name in ("plugin.json", "server.py", "client.js", "README.md"):
         assert "utm_" not in (ROOT / name).read_text(encoding="utf-8"), name
+
+
+# One request costs a fraction of the free plan's monthly allowance, which the
+# whole account shares. About 1100 requests fit in it (AssetFeed's figure).
+FOUR = {"class": "stock", "tickers": "AAPL,MSFT,NVDA,TSLA"}
+
+
+def render_every(server, monkeypatch, tmp_path, api, *, days, step=900, **kw):
+    """Render the cell every `step` seconds for `days` days on a fake clock."""
+    now = [1_000_000.0]
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    for _ in range(days * 86400 // step):
+        run(server, monkeypatch, tmp_path, api, **kw)
+        now[0] += step
+
+
+def test_a_month_of_four_tickers_fits_the_free_allowance(server, monkeypatch, tmp_path):
+    api = Api()
+    render_every(server, monkeypatch, tmp_path, api, days=30, options=FOUR)
+    assert len(api.requests) == 4 * 2 * 30
+
+
+def test_a_forced_refresh_does_not_ask_again(server, monkeypatch, tmp_path):
+    api = Api()
+    run(server, monkeypatch, tmp_path, api)
+    run(server, monkeypatch, tmp_path, api, fresh=True)
+    assert len(api.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "mentions",
+    [{"success": False}, {"success": True, "data": {"series": []}}],
+)
+def test_a_ticker_without_data_is_asked_once_a_day(server, monkeypatch, tmp_path, mentions):
+    api = Api(mentions=mentions)
+    render_every(server, monkeypatch, tmp_path, api, days=1)
+    assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("status", [404, 422, None])
+def test_an_asset_without_sentiment_is_asked_once_a_day(server, monkeypatch, tmp_path, status):
+    api = Api(mood={"success": False})
+
+    def no_index(request, timeout=None):
+        response = api(request, timeout)
+        if status and "get_market_index" in request.full_url:
+            raise urllib.error.HTTPError(
+                request.full_url, status, "nope", email.message.Message(), io.BytesIO(b"{}")
+            )
+        return response
+
+    render_every(server, monkeypatch, tmp_path, no_index, days=1)
+    assert len(api.requests) == 2
+
+
+def test_a_refused_key_is_tried_once_an_hour(server, monkeypatch, tmp_path):
+    api = Api(fail=401)
+    render_every(server, monkeypatch, tmp_path, api, days=1, options=FOUR)
+    assert len(api.requests) == 24
+
+
+def test_a_new_key_is_tried_at_once(server, monkeypatch, tmp_path):
+    run(server, monkeypatch, tmp_path, Api(fail=401), settings={"api_key": "old"})
+    api = Api()
+    out = run(server, monkeypatch, tmp_path, api, settings={"api_key": "new"})
+    assert out["rows"][0]["mentions"] == MENTIONS[-1]
+    assert len(api.requests) == 2

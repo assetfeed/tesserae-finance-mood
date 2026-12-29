@@ -23,7 +23,8 @@ Once the widget is listed in the community catalog: Settings → Widgets → Bro
 - The figures are one value per UTC day and can be a couple of days behind, so the widget prints the date it is showing.
 - A day with too few posts to score has no sentiment value and shows as "-", not as zero.
 - The "History" option shows 7 days by default. 14, 30 and 90 days work only where your key includes them.
-- Each ticker takes two requests, cached for a day. If the key is refused, does not include the chosen history or has no requests left, the widget says so.
+- Each ticker takes two requests, cached for a day, also when the dashboard is refreshed by hand. If the key is refused, does not include the chosen history or has no requests left, the widget says so.
+- The free AssetFeed plan has a monthly usage limit, shared by everything on your account. Several tickers, together with your other use of the account, can run it out.
 - The widget talks only to `api.assetfeed.com` and writes its cache to its own data directory.
 
 ## Tests

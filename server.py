@@ -7,7 +7,8 @@ https://assetfeed.com/market-data/api
 
 The figures are one value per UTC day and can be a couple of days behind,
 so the widget shows whatever date actually arrived. Each ticker takes two
-requests, cached for a day.
+requests, cached for a day. Requests count against the account's monthly
+allowance, so a forced refresh reads the same cache.
 """
 
 from __future__ import annotations
@@ -36,6 +37,10 @@ USER_AGENT = "tesserae/0.1 (+finance_mood)"
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,59}$")
 CLASSES = ("stock", "etf", "crypto", "forex", "commodity")
 SLUG_CLASSES = ("crypto", "commodity")  # lowercase slugs, the rest are symbols
+
+
+# Refused keys and when, kept in memory only: a new key is tried at once.
+_refused: dict[str, float] = {}
 
 
 class ApiError(Exception):
@@ -81,7 +86,7 @@ def _get(endpoint: str, params: dict[str, Any], key: str) -> dict[str, Any]:
         raise ApiError("Couldn't reach AssetFeed.") from err
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict) or payload.get("success") is not True:
-        raise ApiError(f"No data for {ticker}.")
+        raise ApiError(f"No data for {ticker}.", 422)
     return data
 
 
@@ -110,7 +115,7 @@ def _load(asset_class: str, ticker: str, key: str, span: int) -> tuple[dict[str,
     ]
     counted = [d for d in days if d["mentions"] is not None]
     if not counted:
-        raise ApiError(f"No data for {ticker}.")
+        raise ApiError(f"No data for {ticker}.", 422)
 
     moods: dict[str, tuple[Any, Any]] = {}
     complete = True
@@ -120,7 +125,8 @@ def _load(asset_class: str, ticker: str, key: str, span: int) -> tuple[dict[str,
         for point in _points(index, "day", span):
             moods[point["day"]] = (_number(point.get("value")), point.get("label"))
     except ApiError as err:
-        complete = False
+        # An asset with no sentiment won't have it in a few hours either.
+        complete = err.status in (404, 422)
         if err.status in (401, 403, 429):
             note = str(err)
     for day in days:
@@ -144,9 +150,7 @@ def _load(asset_class: str, ticker: str, key: str, span: int) -> tuple[dict[str,
     return row, complete
 
 
-def _row(
-    asset_class: str, ticker: str, key: str, data_dir: Path, fresh: bool, span: int
-) -> dict[str, Any]:
+def _row(asset_class: str, ticker: str, key: str, data_dir: Path, span: int) -> dict[str, Any]:
     cache = data_dir / f"{asset_class}_{ticker}_{span}.json"
     try:
         entry = json.loads(cache.read_text(encoding="utf-8"))
@@ -155,20 +159,22 @@ def _row(
 
     now = time.time()
     row = entry.get("row")
-    if not fresh:
-        if row and now - entry.get("ok_at", 0) < entry.get("ttl", CACHE_TTL_S):
-            return row
-        if now - entry.get("err_at", 0) < entry.get("err_ttl", 0):
-            if row:
-                return {**row, "note": entry["error"]} if entry.get("limited") else row
-            return {"ticker": ticker, "error": entry["error"]}
+    if row and now - entry.get("ok_at", 0) < entry.get("ttl", CACHE_TTL_S):
+        return row
+    if now - entry.get("err_at", 0) < entry.get("err_ttl", 0):
+        if row:
+            return {**row, "note": entry["error"]} if entry.get("limited") else row
+        return {"ticker": ticker, "error": entry["error"]}
+    if now - _refused.get(key, 0) < ERROR_TTL_S:
+        return {"ticker": ticker, "error": REFUSED_KEY}
 
     try:
         row, complete = _load(asset_class, ticker, key, span)
     except ApiError as err:
-        # A refused key has to be seen and fixed, so it is never cached or
-        # covered up by an older reading.
+        # A refused key has to be seen and fixed, so it is never written to
+        # the cache or covered up by an older reading.
         if err.status == 401 or str(err) == REFUSED_KEY:
+            _refused[key] = now
             return {"ticker": ticker, "error": str(err)}
         entry["error"] = str(err)
         entry["err_at"] = now
@@ -208,9 +214,8 @@ def fetch(
 
     data_dir = Path(ctx["data_dir"])
     data_dir.mkdir(parents=True, exist_ok=True)
-    fresh = bool(ctx.get("fresh"))
     rows = [
-        _row(asset_class, t, key, data_dir, fresh, span)
+        _row(asset_class, t, key, data_dir, span)
         if SAFE.match(t)
         else {"ticker": t[:12], "error": "Not a valid ticker."}
         for t in tickers
